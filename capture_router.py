@@ -28,7 +28,7 @@ import logging
 import tempfile
 import subprocess
 import datetime as dt
-from typing import Optional, List, Dict
+from typing import Any, Optional, List, Dict
 
 from fastapi import (APIRouter, UploadFile, File, Form, Header, HTTPException,
                      BackgroundTasks, Depends, Query)
@@ -50,8 +50,12 @@ TAG_MODEL = os.environ.get("CAPTURE_TAG_MODEL", "claude-sonnet-5-5")
 MAX_SECONDS = 2 * 60 * 60          # Sarvam batch limit per file
 TAG_CHUNK = 40                     # utterances per Claude call
 CHANNELS = {"in_person", "phone", "video"}
-ROLES = {"advisor", "client", "colleague", "other"}
-CONVERSATION_TYPES = {"client", "team"}
+ROLES = {"advisor", "client", "colleague", "presenter", "other"}
+# client   = advisor with a client (often the whole family)
+# rm       = advisor with relationship managers (questions, coaching, client cases)
+# org_call = organisation / team calls (market views, house views, announcements)
+CONVERSATION_TYPES = {"client", "rm", "org_call"}
+CTYPE_ALIASES = {"team": "rm"}
 PROCESSING = {"uploaded", "transcribing", "tagging"}
 
 INTENTS: Dict[str, str] = {
@@ -76,9 +80,26 @@ INTENTS: Dict[str, str] = {
     "admin_request":         "KYC, nominee, statements, mandate, address change",
     "small_talk":            "Rapport / non-finance chat",
     "acknowledgement":       "Ok / yes / understood with no new content",
-    "advisor_turn":          "Said by the advisor",
     "other":                 "Nothing above fits",
 }
+# What the person explaining says (advisor, presenter, senior colleague) — tagged too, so Fluid learns answers, not just questions
+SPEAK_INTENTS: Dict[str, str] = {
+    "market_view":           "View on markets / economy / rates / global events",
+    "house_view_allocation": "House view or recommended asset allocation / over-underweight",
+    "data_point":            "A specific number, fact or dated event (index level, Fed date, valuation)",
+    "product_explanation":   "Explains how a fund / product / structure works",
+    "recommendation":        "Recommends a specific action, fund or switch",
+    "risk_explanation":      "Explains risk, volatility, drawdowns, time horizon",
+    "tax_explanation":       "Explains tax treatment or tax planning",
+    "reassurance":           "Behavioural reassurance — stay invested, don't panic",
+    "objection_handling":    "Answers a doubt or pushback",
+    "discovery_question":    "Asks the client/RM about goals, needs, situation",
+    "coaching":              "Guidance to RMs on how to handle clients / pitch / process",
+    "process_next_steps":    "Next steps, paperwork, follow-ups, logistics",
+    "announcement":          "Organisational update, target, policy, launch",
+}
+ASK_INTENTS = dict(INTENTS)
+INTENTS = {**ASK_INTENTS, **SPEAK_INTENTS}
 # Intent → Fluid cards that should appear (lets the dataset score and train Fluid's triggers)
 FLUID_CARDS = {
     "stop_sip_pause": ["f_bear_market", "f_sip_lumpsum"], "market_fear": ["f_bear_market", "f_market_valuation"],
@@ -87,6 +108,8 @@ FLUID_CARDS = {
     "tax_query": ["f_tax_equity", "f_tax_changes"], "tax_harvesting": ["f_tax_harvest", "f_tax_equity"],
     "tax_crossborder": ["f_tax_nri", "f_tax_dtaa", "f_tax_home", "f_tax_residency"],
     "tax_structure": ["f_tax_entity", "f_tax_planning"], "fees_costs": [], "third_party_opinion": [],
+    "market_view": ["f_house_view", "f_market_valuation"], "house_view_allocation": ["f_house_view", "f_asset_class"],
+    "tax_explanation": ["f_tax_equity"], "reassurance": ["f_bear_market"], "risk_explanation": ["f_bear_market"],
 }
 
 EMOTIONS = ["calm", "curious", "anxious", "frustrated", "skeptical", "excited", "confused"]
@@ -237,8 +260,9 @@ def transcribe(s: dict):
         local = os.path.join(td, "audio.mp3")
         bucket().blob(s["audio_path"]).download_to_filename(local)
 
-        kwargs = dict(model=STT_MODEL, mode="codemix", with_diarization=True,
-                      num_speakers=int(s.get("num_speakers") or 2))
+        kwargs = dict(model=STT_MODEL, mode="codemix", with_diarization=True)
+        if int(s.get("num_speakers") or 0) > 0:      # 0 / missing = let Sarvam detect how many people spoke
+            kwargs["num_speakers"] = int(s["num_speakers"])
         if s.get("language_hint"):
             kwargs["language_code"] = s["language_hint"]
         terms = keyterms(s.get("client_id"))
@@ -313,25 +337,43 @@ def write_utterances(ref, entries):
         b.commit()
 
 
-TAG_SYSTEM = f"""You annotate transcripts of Indian wealth-management conversations between an advisor (RM) and a client, to build a training dataset.
+TAG_SYSTEM = f"""You annotate transcripts of Indian wealth-management conversations to build a training dataset for an advisor co-pilot.
+Every line matters — tag what EVERY speaker says, whoever they are.
 
-Transcripts are code-mixed: English words in Latin script; Tamil, Malayalam, Hindi or other Indic words in native script. Speech-to-text can mangle fund or company names; correct obvious ones in the translation.
+Transcripts are code-mixed: English words in Latin script; Tamil, Malayalam, Hindi or other Indic words in native script.
+Speech-to-text can mangle fund or company names; correct obvious ones in the translation.
+There may be many speakers (a client's whole family, several RMs, several presenters).
 
 For EVERY utterance under "Annotate", return:
 - i: the index shown after #
-- en: faithful English translation. Keep tone and hedging ("I'm a little scared", not "I am concerned"). Keep finance terms as spoken (SIP, NAV, FD, small cap).
-- intent: one code from the list below. Use "advisor_turn" for anything the advisor says. Use "other" only if nothing fits.
+- en: faithful English translation. Keep tone and hedging ("I'm a little scared", not "I am concerned"). Keep finance terms as spoken.
+- intent: ONE code. Questions, concerns, needs and situations → ASK codes. Explanations, views, answers, advice → SPEAK codes.
+  Anyone can use either list (a client can state a fact; an RM can explain). "other" only if nothing fits.
 - emotion: one of {", ".join(EMOTIONS)}
 - intensity: 1 (mild) to 3 (strong)
-- entities: funds, AMCs, stocks, instruments or amounts mentioned, as short strings ([] if none)
+- entities: funds, AMCs, stocks, instruments, amounts, dates or events mentioned, as short strings ([] if none)
 
-Also return advisor_speaker: the speaker id most likely to be the advisor (explains, recommends, asks about goals and risk).
+Also return speaker_roles: a role for every speaker id seen in this chunk —
+  advisor   = the recording advisor (leads a client meeting, or the senior person answering RMs)
+  client    = any client or client family member
+  colleague = relationship managers / team members asking or discussing
+  presenter = someone presenting a market / house view or organisational update on a team call
+  other
 
-Intent codes:
-""" + "\n".join(f"- {k}: {v}" for k, v in INTENTS.items()) + """
+ASK codes:
+""" + "\n".join(f"- {k}: {v}" for k, v in ASK_INTENTS.items()) + """
+
+SPEAK codes:
+""" + "\n".join(f"- {k}: {v}" for k, v in SPEAK_INTENTS.items()) + """
 
 Respond with JSON only, no prose, no code fences:
-{"advisor_speaker":"0","utterances":[{"i":0,"en":"...","intent":"...","emotion":"...","intensity":1,"entities":[]}]}"""
+{"speaker_roles":{"0":"advisor","1":"client"},"utterances":[{"i":0,"en":"...","intent":"...","emotion":"...","intensity":1,"entities":[]}]}"""
+
+CTYPE_CONTEXT = {
+    "client": "Conversation type: CLIENT MEETING — the advisor with a client, possibly several family members.",
+    "rm": "Conversation type: RM CONVERSATION — the senior advisor with relationship managers (questions, client cases, coaching).",
+    "org_call": "Conversation type: ORGANISATION CALL — internal team call with presenters (market views, house views, updates) and listeners.",
+}
 
 
 def _parse_json(text: str) -> dict:
@@ -347,11 +389,7 @@ def _parse_json(text: str) -> dict:
 
 
 def _tag_chunk(client, chunk, ctx, conversation_type="client") -> dict:
-    lines = []
-    if conversation_type == "team":
-        lines.append("This is an internal TEAM conversation: a senior advisor with relationship managers discussing clients. "
-                     "Treat the person explaining / answering as the advisor (intent advisor_turn); tag questions and client "
-                     "situations raised by the other speakers with the intent they describe.\n")
+    lines = [CTYPE_CONTEXT.get(conversation_type, CTYPE_CONTEXT["client"]), ""]
     if ctx:
         lines.append("Context (do not annotate):")
         lines += [f"[speaker {u['speaker_id']}] {u['text_codemix']}" for u in ctx]
@@ -370,8 +408,9 @@ def tag_session(ref):
     docs = sorted((d.to_dict() for d in ref.collection("utterances").stream()), key=lambda u: u["i"])
     if not docs:
         return
-    ctype = (ref.get().to_dict() or {}).get("conversation_type", "client")
-    votes: Dict[str, int] = {}
+    ctype = CTYPE_ALIASES.get((ref.get().to_dict() or {}).get("conversation_type", "client"),
+                              (ref.get().to_dict() or {}).get("conversation_type", "client"))
+    votes: Dict[str, Dict[str, int]] = {}
     for start in range(0, len(docs), TAG_CHUNK):
         chunk = docs[start:start + TAG_CHUNK]
         ctx = docs[max(0, start - 6):start]
@@ -380,9 +419,11 @@ def tag_session(ref):
         except Exception:  # one retry, then give up on this chunk only
             log.warning("tag chunk %s failed, retrying", start)
             result = _tag_chunk(client, chunk, ctx, ctype)
-        adv = str(result.get("advisor_speaker", ""))
-        if adv:
-            votes[adv] = votes.get(adv, 0) + len(chunk)
+        for sp, role in (result.get("speaker_roles") or {}).items():
+            if role in ROLES:
+                n_lines = sum(1 for u in chunk if u["speaker_id"] == str(sp)) or 1
+                votes.setdefault(str(sp), {}).setdefault(role, 0)
+                votes[str(sp)][role] += n_lines
         by_i = {int(u["i"]): u for u in result.get("utterances", []) if "i" in u}
         b = db().batch()
         for u in chunk:
@@ -405,16 +446,49 @@ def tag_session(ref):
     session = ref.get().to_dict()
     if session.get("speaker_map_source") != "human":
         speakers = sorted({u["speaker_id"] for u in docs})
-        advisor = max(votes, key=votes.get) if votes else speakers[0]
-        other = "colleague" if ctype == "team" else "client"
-        ref.update({"speaker_map": {sp: ("advisor" if sp == advisor else other) for sp in speakers},
-                    "speaker_map_source": "ai"})
+        default = {"client": "client", "rm": "colleague", "org_call": "presenter"}.get(ctype, "other")
+        smap = {sp: (max(votes[sp], key=votes[sp].get) if votes.get(sp) else default) for sp in speakers}
+        ref.update({"speaker_map": smap, "speaker_map_source": "ai", "speakers": speakers})
+    if ctype == "org_call":
+        try:
+            extract_insights(ref, client)
+        except Exception as e:  # noqa: BLE001 — insights are a bonus; never fail the session
+            log.warning("insight extraction failed: %s", e)
+
+
+INSIGHT_SYSTEM = """You turn an internal wealth-management team call into structured, dated market context for advisors.
+Use only what was said. Do not add outside knowledge. Keep each item short and specific.
+Return JSON only, no prose, no code fences:
+{"summary": "3-5 sentences",
+ "house_views": [{"asset": "e.g. Equity / Mid & small cap / Debt duration / Gold / US equity", "stance": "overweight | neutral | underweight | add | reduce | hold", "rationale": "..."}],
+ "events": [{"date": "YYYY-MM-DD or null", "event": "...", "why_it_matters": "..."}],
+ "data_points": [{"fact": "...", "as_of": "YYYY-MM-DD or null"}],
+ "talking_points": ["ready-to-say lines for client conversations"],
+ "valid_until": "YYYY-MM-DD — when this view should be treated as stale (default ~30 days after the call)"}"""
+
+
+def extract_insights(ref, client):
+    docs = sorted((d.to_dict() for d in ref.collection("utterances").stream()), key=lambda u: u["i"])
+    s = ref.get().to_dict() or {}
+    call_date = (s.get("recorded_at") or now().isoformat())[:10]
+    text = "\n".join(f"[{(s.get('speaker_map') or {}).get(u['speaker_id'], u['speaker_id'])}] "
+                     f"{u.get('text_en') or u['text_codemix']}" for u in docs)[:150000]
+    msg = client.messages.create(model=TAG_MODEL, max_tokens=4000, system=INSIGHT_SYSTEM,
+                                 messages=[{"role": "user", "content": f"Call date: {call_date}\n\nTranscript:\n{text}"}])
+    data = _parse_json("".join(getattr(b, "text", "") for b in msg.content))
+    data["call_date"] = call_date
+    ref.update({"insights": data})
+    db().collection("fluid_insights").document(ref.id).set({
+        **data, "session_id": ref.id, "advisor_id": s.get("advisor_id"), "status": "pending",
+        "created_at": now(), "updated_at": now(),
+    })
 
 
 # ---------------------------------------------------------------- endpoints
 @router.get("/taxonomy")
 def taxonomy():
-    return {"intents": INTENTS, "emotions": EMOTIONS, "channels": sorted(CHANNELS), "roles": sorted(ROLES)}
+    return {"intents": INTENTS, "ask_intents": ASK_INTENTS, "speak_intents": SPEAK_INTENTS, "emotions": EMOTIONS,
+            "channels": sorted(CHANNELS), "roles": sorted(ROLES), "conversation_types": sorted(CONVERSATION_TYPES)}
 
 
 @router.post("/sessions")
@@ -423,7 +497,7 @@ async def create_session(bg: BackgroundTasks,
                          client_id: str = Form(""),
                          channel: str = Form("in_person"),
                          language_hint: str = Form(""),
-                         num_speakers: int = Form(2),
+                         num_speakers: int = Form(0),
                          recorded_at: str = Form(""),
                          source: str = Form("recorded"),
                          conversation_type: str = Form("client"),
@@ -456,11 +530,12 @@ async def create_session(bg: BackgroundTasks,
         "advisor_id": uid,
         "client_id": client_id.strip() or None,
         "channel": channel,
-        "conversation_type": conversation_type if conversation_type in CONVERSATION_TYPES else "client",
+        "conversation_type": (CTYPE_ALIASES.get(conversation_type, conversation_type)
+                              if CTYPE_ALIASES.get(conversation_type, conversation_type) in CONVERSATION_TYPES else "client"),
         "source": source if source in {"recorded", "uploaded"} else "recorded",
         "language_hint": language_hint or None,
         "detected_language": None,
-        "num_speakers": max(1, min(6, num_speakers)),
+        "num_speakers": max(0, min(10, num_speakers)),
         "audio_path": path,
         "duration_sec": secs,
         "recorded_at": recorded_at or now().isoformat(),
@@ -529,6 +604,69 @@ def set_speakers(sid: str, body: SpeakerMap, uid: str = Depends(current_advisor)
     return {"ok": True}
 
 
+class SessionUpdate(BaseModel):
+    conversation_type: Optional[str] = None
+    client_id: Optional[str] = None
+    num_speakers: Optional[int] = None
+
+
+@router.patch("/sessions/{sid}")
+def update_session(sid: str, body: SessionUpdate, uid: str = Depends(current_advisor)):
+    ref, _ = _owned(sid, uid)
+    upd = {"updated_at": now()}
+    if body.conversation_type is not None:
+        ct = CTYPE_ALIASES.get(body.conversation_type, body.conversation_type)
+        if ct not in CONVERSATION_TYPES:
+            raise HTTPException(400, f"conversation_type must be one of {sorted(CONVERSATION_TYPES)}")
+        upd["conversation_type"] = ct
+        upd["speaker_map_source"] = None   # let the AI re-guess roles for the new type
+    if body.client_id is not None:
+        upd["client_id"] = body.client_id.strip() or None
+    if body.num_speakers is not None:
+        upd["num_speakers"] = max(0, min(10, body.num_speakers))
+    ref.update(upd)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- Fluid insights (from organisation calls)
+@router.get("/insights")
+def list_insights(status: str = "approved", active: bool = False, uid: str = Depends(current_advisor)):
+    q = db().collection("fluid_insights").where("advisor_id", "==", uid)
+    rows = []
+    today = dt.date.today().isoformat()
+    for d in q.stream():
+        x = d.to_dict()
+        if status != "all" and x.get("status") != status:
+            continue
+        if active and (x.get("valid_until") or "9999") < today:
+            continue
+        rows.append({"id": d.id, **{k: (v.isoformat() if isinstance(v, dt.datetime) else v) for k, v in x.items()}})
+    rows.sort(key=lambda r: r.get("call_date") or "", reverse=True)
+    return rows
+
+
+class InsightDecision(BaseModel):
+    insight: Optional[Dict[str, Any]] = None   # edited content
+    status: str = "approved"
+
+
+@router.post("/insights/{iid}")
+def decide_insight(iid: str, body: InsightDecision, uid: str = Depends(current_advisor)):
+    ref = db().collection("fluid_insights").document(iid)
+    snap = ref.get()
+    if not snap.exists or snap.to_dict().get("advisor_id") != uid:
+        raise HTTPException(404, "Not found")
+    if body.status not in ("approved", "rejected", "pending"):
+        raise HTTPException(400, "status must be approved | rejected | pending")
+    upd = {"status": body.status, "decided_at": now(), "updated_at": now()}
+    if body.insight:
+        for k in ("summary", "house_views", "events", "data_points", "talking_points", "valid_until"):
+            if k in body.insight:
+                upd[k] = body.insight[k]
+    ref.update(upd)
+    return {"ok": True}
+
+
 class TagUpdate(BaseModel):
     intent: str
     emotion: Optional[str] = None
@@ -567,13 +705,13 @@ def review_utterance(sid: str, i: int, body: TagUpdate, uid: str = Depends(curre
 
 @router.post("/sessions/{sid}/confirm-remaining")
 def confirm_remaining(sid: str, uid: str = Depends(current_advisor)):
-    """Accept AI tags as-is for every unreviewed client utterance (flagged bulk=True in export)."""
+    """Accept AI tags as-is for every unreviewed line (flagged bulk=True in export)."""
     ref, d = _owned(sid, uid)
     smap = d.get("speaker_map") or {}
     b, n, total = db().batch(), 0, 0
     for snap in ref.collection("utterances").where("reviewed", "==", False).stream():
         u = snap.to_dict()
-        if smap.get(u["speaker_id"]) not in ("client", "colleague") or not u.get("ai_tags"):
+        if not u.get("ai_tags"):
             continue
         b.update(snap.reference, {"reviewed": True, "human_tags": {
             **u["ai_tags"], "custom_intent": False, "note": None, "reviewed_by": uid,
@@ -643,22 +781,24 @@ def _client_rows(uid: str, reviewed_only: bool):
         smap = d.get("speaker_map") or {}
         utts = sorted((u.to_dict() for u in s.reference.collection("utterances").stream()),
                       key=lambda u: u["i"])
-        last_advisor = None
+        prev_line = None
         for u in utts:
             role = smap.get(u["speaker_id"], "other")
-            if role == "advisor":
-                last_advisor = u.get("text_en_human") or u.get("text_en") or u["text_codemix"]
-                continue
-            if role not in ("client", "colleague") or (reviewed_only and not u.get("reviewed")):
+            text_en = u.get("text_en_human") or u.get("text_en") or u["text_codemix"]
+            if reviewed_only and not u.get("reviewed"):
+                prev_line = (role, text_en)
                 continue
             tags = u.get("human_tags") or u.get("ai_tags") or {}
+            intent = tags.get("intent")
             yield {
                 "session_id": s.id,
                 "utterance": u["i"],
                 "client_id": d.get("client_id"),
                 "channel": d.get("channel"),
-                "conversation_type": d.get("conversation_type", "client"),
+                "conversation_type": CTYPE_ALIASES.get(d.get("conversation_type", "client"), d.get("conversation_type", "client")),
+                "speaker_id": u["speaker_id"],
                 "speaker_role": role,
+                "intent_group": "speak" if intent in SPEAK_INTENTS else "ask",
                 "language": d.get("detected_language") or d.get("language_hint"),
                 "text_codemix": u["text_codemix"],
                 "text_en": u.get("text_en_human") or u.get("text_en"),
@@ -667,11 +807,12 @@ def _client_rows(uid: str, reviewed_only: bool):
                 "emotion": tags.get("emotion"),
                 "intensity": tags.get("intensity"),
                 "entities": tags.get("entities") or [],
-                "prev_advisor_line": last_advisor,
+                "prev_line": {"role": prev_line[0], "text_en": prev_line[1]} if prev_line else None,
                 "label_source": ("human_bulk" if (u.get("human_tags") or {}).get("bulk")
                                  else "human" if u.get("human_tags") else "ai"),
                 "start": u.get("start"),
             }
+            prev_line = (role, text_en)
 
 
 @router.get("/stats")
@@ -693,7 +834,8 @@ def stats(uid: str = Depends(current_advisor)):
         "sessions": len(sessions),
         "ready_sessions": sum(1 for s in sessions if s.get("status") == "ready"),
         "hours": round(sum(s.get("duration_sec") or 0 for s in sessions) / 3600, 2),
-        "client_utterances": len(rows),
+        "client_utterances": len(rows),   # all tagged lines (name kept for the UI)
+        "by_conversation_type": {c: sum(1 for s in sessions if CTYPE_ALIASES.get(s.get("conversation_type", "client"), s.get("conversation_type", "client")) == c) for c in CONVERSATION_TYPES},
         "reviewed": sum(1 for r in rows if r["label_source"] != "ai"),
         "by_intent": by_intent,
         "by_language": by_lang,
