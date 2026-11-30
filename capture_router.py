@@ -247,7 +247,8 @@ def process_session(sid: str, stage: str = "all"):
                 "utterance_count": len(entries),
                 "speakers": sorted({str(e.get("speaker_id", "0")) for e in entries}),
             })
-        if stage == "tag" and not (ref.get().to_dict() or {}).get("voice_match"):
+        cur = ref.get().to_dict() or {}
+        if stage == "tag" and not cur.get("voice_match") and cur.get("source") != "live":
             identify_me(ref)          # voiceprint may have been enrolled after the first run
         ref.update({"status": "tagging", "updated_at": now()})
         tag_session(ref)
@@ -479,7 +480,7 @@ def tag_session(ref):
         b.commit()
 
     session = ref.get().to_dict()
-    if session.get("speaker_map_source") != "human":
+    if session.get("speaker_map_source") not in ("human", "voice"):
         speakers = sorted({u["speaker_id"] for u in docs})
         default = {"client": "client", "rm": "colleague", "org_call": "presenter"}.get(ctype, "other")
         smap = {sp: (max(votes[sp], key=votes[sp].get) if votes.get(sp) else default) for sp in speakers}

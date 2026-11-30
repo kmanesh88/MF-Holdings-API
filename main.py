@@ -54,6 +54,10 @@ app.include_router(backup_router)
 from voice_router import router as voice_router
 app.include_router(voice_router)
 
+# Fluid Live (real-time co-pilot over WebSocket)
+from live_router import router as live_router
+app.include_router(live_router)
+
 # Alerts module (advisor-facing: client exposure look-through, price-move alerts)
 from alerts_router import router as alerts_router
 app.include_router(alerts_router)
