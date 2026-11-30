@@ -8,3 +8,5 @@ anthropic>=0.40.0
 firebase-admin
 sarvamai
 imageio-ffmpeg
+sherpa-onnx
+numpy

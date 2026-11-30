@@ -240,12 +240,15 @@ def process_session(sid: str, stage: str = "all"):
             ref.update({"status": "transcribing", "error": None, "updated_at": now()})
             entries, lang, job_id = transcribe(s)
             write_utterances(ref, entries)
+            identify_me(ref)
             ref.update({
                 "detected_language": lang,
                 "sarvam_job_id": job_id,
                 "utterance_count": len(entries),
                 "speakers": sorted({str(e.get("speaker_id", "0")) for e in entries}),
             })
+        if stage == "tag" and not (ref.get().to_dict() or {}).get("voice_match"):
+            identify_me(ref)          # voiceprint may have been enrolled after the first run
         ref.update({"status": "tagging", "updated_at": now()})
         tag_session(ref)
         ref.update({"status": "ready", "processed_at": now(), "updated_at": now()})
@@ -300,6 +303,31 @@ def transcribe(s: dict):
                                       ts.get("end_time_seconds", []))]
     entries = [e for e in entries if (e.get("transcript") or "").strip()]
     return entries, data.get("language_code"), getattr(job, "job_id", None)
+
+
+def identify_me(ref):
+    """Find the advisor's own voice among diarized speakers (no-op if no voiceprint enrolled)."""
+    try:
+        from voice_router import match_recording
+        s = ref.get().to_dict() or {}
+        utts = [d.to_dict() for d in ref.collection("utterances").stream()]
+        with tempfile.TemporaryDirectory() as td:
+            local = os.path.join(td, "a.mp3")
+            bucket().blob(s["audio_path"]).download_to_filename(local)
+            res = match_recording(s["advisor_id"], local, utts)
+        if not res:
+            return
+        b, n = db().batch(), 0
+        for i, sc in res.pop("utt_scores", {}).items():
+            b.update(ref.collection("utterances").document(f"{int(i):05d}"), {"me_score": sc})
+            n += 1
+            if n == 400:
+                b.commit(); b, n = db().batch(), 0
+        if n:
+            b.commit()
+        ref.update({"voice_match": res, "me_speaker": res.get("me_speaker")})
+    except Exception as e:  # noqa: BLE001 — voice ID must never break a recording
+        log.warning("voice identification skipped: %s", e)
 
 
 def _delete_collection(col):
@@ -388,14 +416,20 @@ def _parse_json(text: str) -> dict:
         raise
 
 
-def _tag_chunk(client, chunk, ctx, conversation_type="client") -> dict:
-    lines = [CTYPE_CONTEXT.get(conversation_type, CTYPE_CONTEXT["client"]), ""]
+def _tag_chunk(client, chunk, ctx, conversation_type="client", me=None) -> dict:
+    lines = [CTYPE_CONTEXT.get(conversation_type, CTYPE_CONTEXT["client"])]
+    if me is not None:
+        lines.append(f"Speaker {me} is the recording advisor — confirmed by voice recognition. Give speaker {me} the role 'advisor' "
+                     "and no other speaker that role.")
+    lines.append("Lines marked (advisor voice) were spoken by the recording advisor (voice recognition), even if the speaker id is shared.")
+    lines.append("")
     if ctx:
         lines.append("Context (do not annotate):")
         lines += [f"[speaker {u['speaker_id']}] {u['text_codemix']}" for u in ctx]
         lines.append("")
     lines.append("Annotate:")
-    lines += [f"#{u['i']} [speaker {u['speaker_id']}] {u['text_codemix']}" for u in chunk]
+    lines += [f"#{u['i']} [speaker {u['speaker_id']}]{' (advisor voice)' if (u.get('me_score') or 0) >= 0.6 else ''} {u['text_codemix']}"
+              for u in chunk]
     msg = client.messages.create(model=TAG_MODEL, max_tokens=8000, system=TAG_SYSTEM,
                                  messages=[{"role": "user", "content": "\n".join(lines)}])
     text = "".join(getattr(b, "text", "") for b in msg.content)
@@ -411,14 +445,15 @@ def tag_session(ref):
     ctype = CTYPE_ALIASES.get((ref.get().to_dict() or {}).get("conversation_type", "client"),
                               (ref.get().to_dict() or {}).get("conversation_type", "client"))
     votes: Dict[str, Dict[str, int]] = {}
+    me = (ref.get().to_dict() or {}).get("me_speaker")
     for start in range(0, len(docs), TAG_CHUNK):
         chunk = docs[start:start + TAG_CHUNK]
         ctx = docs[max(0, start - 6):start]
         try:
-            result = _tag_chunk(client, chunk, ctx, ctype)
+            result = _tag_chunk(client, chunk, ctx, ctype, me)
         except Exception:  # one retry, then give up on this chunk only
             log.warning("tag chunk %s failed, retrying", start)
-            result = _tag_chunk(client, chunk, ctx, ctype)
+            result = _tag_chunk(client, chunk, ctx, ctype, me)
         for sp, role in (result.get("speaker_roles") or {}).items():
             if role in ROLES:
                 n_lines = sum(1 for u in chunk if u["speaker_id"] == str(sp)) or 1
@@ -448,6 +483,8 @@ def tag_session(ref):
         speakers = sorted({u["speaker_id"] for u in docs})
         default = {"client": "client", "rm": "colleague", "org_call": "presenter"}.get(ctype, "other")
         smap = {sp: (max(votes[sp], key=votes[sp].get) if votes.get(sp) else default) for sp in speakers}
+        if me is not None:
+            smap = {sp: ("advisor" if sp == me else (default if r == "advisor" else r)) for sp, r in smap.items()}
         ref.update({"speaker_map": smap, "speaker_map_source": "ai", "speakers": speakers})
     if ctype == "org_call":
         try:
@@ -798,6 +835,8 @@ def _client_rows(uid: str, reviewed_only: bool):
                 "conversation_type": CTYPE_ALIASES.get(d.get("conversation_type", "client"), d.get("conversation_type", "client")),
                 "speaker_id": u["speaker_id"],
                 "speaker_role": role,
+                "is_advisor_voice": bool(d.get("me_speaker") is not None and u["speaker_id"] == d.get("me_speaker"))
+                                    or (u.get("me_score") or 0) >= 0.6,
                 "intent_group": "speak" if intent in SPEAK_INTENTS else "ask",
                 "language": d.get("detected_language") or d.get("language_hint"),
                 "text_codemix": u["text_codemix"],

@@ -50,6 +50,10 @@ app.include_router(tax_router)
 from backup_router import router as backup_router
 app.include_router(backup_router)
 
+# Voice recognition (advisor voiceprint)
+from voice_router import router as voice_router
+app.include_router(voice_router)
+
 # Alerts module (advisor-facing: client exposure look-through, price-move alerts)
 from alerts_router import router as alerts_router
 app.include_router(alerts_router)
